@@ -502,6 +502,17 @@ The following are non-obvious properties of the data rather than defects.
   reward token → everything else). A token with no qualifying pool keeps its
   last price for up to 7 days, then reads `0`. Rows written before this change
   (ADR 0003) carry the oracle-era tags `fresh` / `pool-implied`.
+- **Four guards sit on top of that (ADR 0011).** A bridged token with a deep
+  market on Optimism or Base (WETH, XVELO, xAERO, wstETH, WBTC, ezETH, weETH,
+  cbETH, wrsETH, EURC, USD+, SNX on their other chains) takes that market's
+  hourly price whenever its local pool is under $10,000 deep
+  (`priceSource = canonical-*`). A token whose own pool values it at under a
+  tenth of its last price, while holding a meaningful amount of it, reads `0`
+  at once instead of keeping that price for 7 days. A price 100,000 times the
+  previous hour's is not taken until a second hour confirms it (the hour in
+  between is tagged `carried`). And a V2 pool's `totalLiquidityUSD` counts each
+  side at no more than 10 times the other (100 times for a stable pool), so a
+  drained pool is valued by what is left in it.
 - **Per-user staked-USD is as-of-last-activity, not current.**
   `UserStatsPerPool.currentLiquidityStakedUSD` (CL pools) is revalued only at
   hourly snapshot time, and a snapshot is written only when that user is active.

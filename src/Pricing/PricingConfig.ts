@@ -76,6 +76,43 @@ export const PRICE_CARRY_WINDOW_MS = 7 * 24 * MS_IN_AN_HOUR;
  */
 export const COUNTERPARTY_FRESHNESS_MS = 2 * MS_IN_AN_HOUR;
 
+/**
+ * A token with a canonical source on another chain takes that source's price
+ * instead of a local pool whose depth is below this (ADR 0011). Measured on
+ * the 2026-11 full sync against Base WETH in the same hour: leaf-chain WETH
+ * priced by a local pool under $2k was off by more than 3% in 7.5% of hours
+ * (99th percentile 9.7%, one hour at 5.9x), $2-5k 1.05%, $5-10k 0.71%, while
+ * the seeded canonical price was off by more than 3% in 0.28% of hours (99th
+ * percentile 1.9%) and local pools from $10k up in 0.1-0.4%. Below $10k the
+ * source is the better price; from $10k up the local market keeps its say.
+ * When the source has no price for the hour, the thin local pool still prices
+ * the token.
+ */
+export const CANONICAL_OVER_LOCAL_BELOW_DEPTH_USD = 10_000n * ONE_USD;
+
+/**
+ * A token stops carrying its last price when one of its own direct pools
+ * values it at less than a `PRICE_COLLAPSE_RATIO`-th of that price while
+ * holding at least the chain's depth floor of the token at the carried price
+ * (ADR 0011). That is a pool drained into the token: the carried price is the
+ * price from before the collapse, and keeping it for the carry window valued
+ * three SAND pools on Base at up to $2.1 trillion for four days.
+ */
+export const PRICE_COLLAPSE_RATIO = 10n;
+
+/**
+ * A price this many times the token's price of the previous refresh is not
+ * accepted at once: the previous price is kept for that refresh, and the next
+ * refresh takes whatever it finds (ADR 0011). Measured on the 2026-11 full
+ * sync: of 7.25M priced refreshes two were beyond it, both one-hour artefacts
+ * of a single extreme pool state (BNKR on Base at 82,000,000x, AION at
+ * 544,000x), while the largest genuine one-hour rise was 10,204x (launch
+ * tokens leaving a placeholder price). Upward only: a fall is a real event far
+ * more often than a rise of this size, and holding a fallen price would
+ * overstate value.
+ */
+export const EXTREME_PRICE_JUMP = 100_000n;
+
 /** Refresh / snapshot cadence: one price refresh per token per clock hour. */
 export const PRICE_REFRESH_INTERVAL_MS = MS_IN_AN_HOUR;
 

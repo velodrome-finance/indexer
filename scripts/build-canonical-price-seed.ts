@@ -30,6 +30,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { TokenId } from "../src/Constants";
+import { listCanonicalSources } from "../src/PriceOverrides";
 import {
   type CanonicalSeedSeries,
   encodeCanonicalSeedSeries,
@@ -39,14 +41,17 @@ import { ChClient, chConfigFromEnv } from "./verify/lib/clickhouse";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * The canonical sources in src/PriceOverrides.ts (`CANONICAL_SOURCES`) with a
- * trustworthy hourly series. Lower-case address; the seed key is the
- * checksummed TokenId, written here as it appears in the store.
+ * Every canonical source configured in src/PriceOverrides.ts
+ * (`CANONICAL_SOURCES`), as checksummed TokenIds, in configuration order. A
+ * `--clickhouse` build from a full sync has a pool-derived hourly series for
+ * each of them (ADR 0011).
  */
 const DEFAULT_SOURCES: ReadonlyArray<string> = [
-  "10-0x4200000000000000000000000000000000000006", // Optimism WETH
-  "10-0x9560e827aF36c94D2Ac33a39bCE1Fe78631088Db", // Optimism VELO (XVELO)
-  "8453-0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee", // Base AERO (xAERO)
+  ...new Set(
+    listCanonicalSources().map(({ source }) =>
+      TokenId(source.chainId, source.address),
+    ),
+  ),
 ];
 
 type Hourly = Map<string, Map<number, bigint>>;

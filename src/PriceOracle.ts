@@ -22,6 +22,7 @@ import {
   buildPricingCandidate,
   combineTwoHopCandidate,
   selectPricingCandidate,
+  showsPriceCollapse,
 } from "./Pricing/PoolRoute";
 import {
   type PriceResolution,
@@ -30,6 +31,7 @@ import {
   isPriceRefreshDue,
 } from "./Pricing/PriceResolution";
 import {
+  CANONICAL_OVER_LOCAL_BELOW_DEPTH_USD,
   MAX_TWO_HOP_PEER_POOLS,
   PRICE_REFRESH_INTERVAL_MS,
   PRICING_TIER,
@@ -166,10 +168,12 @@ export async function createTokenEntity(
  *    (`pool`).
  * 3b. A token with a canonical source on another chain (src/PriceOverrides.ts:
  *    WETH on ETH-equivalent leaf chains → Optimism WETH, XVELO → Optimism
- *    VELO, …), when nothing in step 3 qualified: the committed hourly seed's
- *    price of the source for this block's hour, if the seed covers it
- *    (`canonical-seed`, ADR 0008). The source chain's `Token` is never read
- *    (per-chain entities, ADR 0009).
+ *    VELO, …), when nothing in step 3 qualified or the best pool there is
+ *    under $10K deep (ADR 0011): the committed hourly seed's price of the
+ *    source for this block's hour, if the seed covers it (`canonical-seed`,
+ *    ADR 0008). The source chain's `Token` is never read (per-chain entities,
+ *    ADR 0009). When steps 3b–3d find nothing, a thin pool from step 3 still
+ *    prices the token.
  * 3c. Same case, the seed has no hour: the source's own hourly
  *    `TokenPriceSnapshot` for the last complete hour before this block, read
  *    from ClickHouse by the cached cross-chain `getCanonicalSourcePrice`
@@ -193,6 +197,14 @@ export async function createTokenEntity(
  *    (`pool`, `pricingHops = 2`).
  * 5. Nothing qualified: carry the last price (`carried`) while its last
  *    success is under 7 days old, whatever the tier, else 0 (`unpriced`).
+ *    Not carried, but dropped to 0 at once, when one of the token's own
+ *    direct pools shows the last price is gone: it values the token at under
+ *    a tenth of it while holding at least the depth floor of the token at
+ *    that price (ADR 0011).
+ * 6. A price found in steps 3–4 that is 100,000 times the stored one or more,
+ *    right after a successful refresh, is held back once: this refresh keeps
+ *    the stored price (`carried`) and the next one takes what it finds
+ *    (ADR 0011).
  *
  * Two clocks (#694): `lastUpdatedTimestamp` advances on every due refresh
  * (it is the throttle); `lastSuccessfulPriceTimestamp` only on steps 2–4.
@@ -392,9 +404,14 @@ async function resolveTokenPrice(
   );
   let best = selectPricingCandidate(poolCandidates, minDepthUSD);
   const canonical = getCanonicalSource(chainId, token.address);
-  if (!best && canonical) {
-    // No local pool qualified: the committed hourly seed's price of the
-    // canonical source for this block's hour, if the seed covers it (ADR 0008).
+  if (
+    canonical &&
+    (!best || best.depthUSD < CANONICAL_OVER_LOCAL_BELOW_DEPTH_USD)
+  ) {
+    // No local pool qualified, or only a thin one did (ADR 0011): the
+    // committed hourly seed's price of the canonical source for this block's
+    // hour, if the seed covers it (ADR 0008). When the source has no price
+    // for the hour, a thin local pool still prices the token below.
     const sourceId = TokenId(canonical.chainId, canonical.address);
     const seed = lookupCanonicalSeedPrice(sourceId, blockTimestamp * 1000);
     if (seed) {
@@ -456,7 +473,13 @@ async function resolveTokenPrice(
       minDepthUSD,
     );
   }
-  if (!best) return { kind: "none" };
+  if (!best) {
+    // Nothing qualified. The stored price is carried unless one of the token's
+    // own pools shows it is gone (ADR 0011).
+    return showsPriceCollapse(token.pricePerUSDNew, poolCandidates, minDepthUSD)
+      ? { kind: "none", collapsed: true }
+      : { kind: "none" };
+  }
   return {
     kind: best.kind,
     priceUSD: best.priceUSD,

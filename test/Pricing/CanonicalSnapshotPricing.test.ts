@@ -50,7 +50,7 @@ const SNAPSHOT_PRICE = 1_823_636_840_882_785_821_053n;
 
 /** 2025-10-09 00:30 UTC: inside the seed (Optimism WETH $4,438.642991). */
 const SEED_T = 1_759_996_800 + 1800;
-const SEED_WETH = 4_438_642_991n * 10n ** 12n;
+const SEED_WETH = 4_428_440_070n * 10n ** 12n;
 
 type Responder = (
   input: CanonicalSourcePriceInput,
@@ -66,7 +66,10 @@ function liskStore(opts: {
   at?: number;
   respond?: Responder;
   sourceAt?: number; // an Optimism WETH row's last success; undefined = no row
-  pool?: boolean; // a qualifying $1,300 USDT / 0.5 WETH pool ($2,600)
+  // A Lisk USDT / WETH pool at $2,600: true = $13,000 deep (above the $10K
+  // bar under which the canonical source is preferred, ADR 0011), "thin" =
+  // $1,300 deep (qualifies on Lisk, but under that bar).
+  pool?: boolean | "thin";
 }) {
   const at = opts.at ?? T;
   return createPricingStore({
@@ -84,8 +87,8 @@ function liskStore(opts: {
     pools: opts.pool
       ? [
           makePool(LISK, P_WETH_USDT, LISK_USDT, LISK_WETH, {
-            reserve0: 1_300n * 10n ** 6n,
-            reserve1: E18 / 2n,
+            reserve0: (opts.pool === "thin" ? 1_300n : 13_000n) * 10n ** 6n,
+            reserve1: opts.pool === "thin" ? E18 / 2n : 5n * E18,
           }),
         ]
       : [],
@@ -173,12 +176,27 @@ describe("canonical snapshot effect in refreshTokenPrice (ADR 0009, flow F)", ()
     expect(store.canonicalSourcePriceCalls).toEqual([]);
   });
 
-  it("a qualifying local pool beats the effect (no call)", async () => {
+  it("a local pool of $10K depth or more beats the effect (no call)", async () => {
     const store = liskStore({ pool: true });
     const weth = await refresh(store, LISK, LISK_WETH, T);
     expect(weth.pricePerUSDNew).toBe(USD(2_600));
     expect(store.snapshots.at(-1)?.priceSource).toBe("pool");
     expect(store.canonicalSourcePriceCalls).toEqual([]);
+  });
+
+  it("the effect beats a qualifying but thin local pool (ADR 0011)", async () => {
+    const store = liskStore({ pool: "thin" });
+    const weth = await refresh(store, LISK, LISK_WETH, T);
+    expect(weth.pricePerUSDNew).toBe(SNAPSHOT_PRICE);
+    expect(store.snapshots.at(-1)?.priceSource).toBe("canonical-snapshot");
+    expect(store.canonicalSourcePriceCalls).toHaveLength(1);
+  });
+
+  it("a thin local pool prices the token while the effect has no answer", async () => {
+    const store = liskStore({ pool: "thin", respond: notYet });
+    const weth = await refresh(store, LISK, LISK_WETH, T);
+    expect(weth.pricePerUSDNew).toBe(USD(2_600));
+    expect(store.snapshots.at(-1)?.priceSource).toBe("pool");
   });
 
   it("a fresh source Token row is not read: the effect answers", async () => {

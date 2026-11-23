@@ -76,7 +76,8 @@ export function processPoolSync(
     // totalLiquidityUSD is non-cumulative: overwrite it using the absolute
     // post-sync reserves rather than applying a delta from the previous value.
     // Issue #892: directional TVL cap against a hard-anchor counterparty, using
-    // the freshly-derived pool ratio as the implied-price witness.
+    // the freshly-derived pool ratio as the implied-price witness. ADR 0011:
+    // each side is then counted at no more than a fixed multiple of the other.
     currentTotalLiquidityUSD = calculateLiquidityUSD(
       event.params.reserve0,
       event.params.reserve1,
@@ -85,6 +86,7 @@ export function processPoolSync(
       priceRatios.token0Price,
       priceRatios.token1Price,
       event.chainId,
+      { isStable: liquidityPoolAggregator.isStable },
     );
   }
 

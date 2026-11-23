@@ -7,6 +7,7 @@ import {
   isQualifyingCandidate,
   registerPricingPool,
   selectPricingCandidate,
+  showsPriceCollapse,
 } from "../../src/Pricing/PoolRoute";
 import { MAX_ACCEPTED_PRICE } from "../../src/Pricing/PricingConfig";
 import {
@@ -363,6 +364,88 @@ describe("PoolRoute", () => {
       expect(selectPricingCandidate([], floor)).toBeUndefined();
     });
   });
+  describe("showsPriceCollapse (ADR 0011)", () => {
+    const floor = USD(5_000);
+    const candidate = (
+      priceUSD: bigint,
+      depthUSD: bigint,
+      targetSideUSD: bigint,
+    ): PricingCandidate => ({
+      kind: "pool",
+      sourceId: "pool",
+      priceUSD,
+      depthUSD,
+      targetSideUSD,
+    });
+
+    it("is true when a pool holding more than the floor at the stored price values the token at under a tenth of it", () => {
+      // SAND on Base, 2026-08-22: stored $0.044; the WETH/SAND pool, drained
+      // of WETH, prices SAND 1,000,000x lower and holds trillions of it.
+      const stored = (44n * USD(1)) / 1000n;
+      const pool = candidate(stored / 1_000_000n, USD(3), USD(2_000_000));
+      expect(showsPriceCollapse(stored, [pool], floor)).toBe(true);
+    });
+
+    it("is false for a thin pool that prices the token near the stored price", () => {
+      // WFRAX on Fraxtal: the pool fell under the floor but still agrees.
+      const stored = USD(1) / 2n;
+      const pool = candidate((USD(1) * 48n) / 100n, USD(900), USD(900));
+      expect(showsPriceCollapse(stored, [pool], USD(1_000))).toBe(false);
+    });
+
+    it("needs the pool to hold at least the floor of the token at the stored price", () => {
+      const stored = USD(7);
+      // Pool price $0.20; token side $100 at the pool price = $3,500 at $7.
+      expect(
+        showsPriceCollapse(
+          stored,
+          [candidate(USD(1) / 5n, USD(100), USD(100))],
+          floor,
+        ),
+      ).toBe(false);
+      // Token side $200 at the pool price = $7,000 at $7.
+      expect(
+        showsPriceCollapse(
+          stored,
+          [candidate(USD(1) / 5n, USD(200), USD(200))],
+          floor,
+        ),
+      ).toBe(true);
+    });
+
+    it("uses a strict tenth: a pool at exactly a tenth of the stored price is no collapse", () => {
+      const stored = USD(10);
+      expect(
+        showsPriceCollapse(
+          stored,
+          [candidate(USD(1), USD(1), USD(1_000_000))],
+          floor,
+        ),
+      ).toBe(false);
+      expect(
+        showsPriceCollapse(
+          stored,
+          [candidate(USD(1) - 1n, USD(1), USD(1_000_000))],
+          floor,
+        ),
+      ).toBe(true);
+    });
+
+    it("ignores candidates without a price, and a token without a stored price", () => {
+      expect(showsPriceCollapse(USD(7), [candidate(0n, 0n, 0n)], floor)).toBe(
+        false,
+      );
+      expect(showsPriceCollapse(USD(7), [], floor)).toBe(false);
+      expect(
+        showsPriceCollapse(
+          0n,
+          [candidate(USD(1), USD(1), USD(1_000_000))],
+          floor,
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe("combineTwoHopCandidate (weakest link, ADR 0007)", () => {
     const hop = (depthUSD: bigint, targetSideUSD = depthUSD) => ({
       kind: "pool" as const,

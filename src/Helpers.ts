@@ -24,6 +24,18 @@ const TVL_CAP_RATIO = 10n;
 // Swell USDe/rUSDC) untouched.
 const TVL_CAP_ANCHOR_FLOOR_USD = 1_000n * TEN_TO_THE_18_BI;
 
+// V2 leg bound (ADR 0011). In a V2 pool each side is worth what the pool's own
+// price says the other side is worth: exactly for a volatile pool, within the
+// curve's slack for a stable one. When both sides have a trusted price and one
+// is worth more than this multiple of the other, one of the two stored prices
+// disagrees with the pool by that factor, and the larger side is counted at
+// the multiple only. Measured on the 2026-11 full sync: of 5.30M volatile
+// pool-hours with both sides counted, 530 (33 pools) were beyond 10x, every
+// one a drained pool at a stale price or a one-hour price spike; stable pools
+// sit legitimately up to about 12x, and beyond 100x were depegs only.
+const V2_VOLATILE_LEG_BOUND = 10n;
+const V2_STABLE_LEG_BOUND = 100n;
+
 /**
  * Normalises an unknown value to an error message string.
  * @param err - The unknown value to normalize
@@ -329,6 +341,9 @@ function cappedLegUSD(
  * @param token1Price - Pool ratio: price of token1 in token0 units, 1e18-scaled
  *   (`Pool.token1Price`); implies token1's USD when token0 is the anchor
  * @param chainId - Chain the pool lives on (for the hard-anchor lookup)
+ * @param v2 - Pass for a V2 pool (with its curve) to also apply the V2 leg
+ *   bound ({@link boundV2LegsUSD}, ADR 0011); omit for a CL pool, whose two
+ *   sides are legitimately unequal
  * @returns Total pool USD (1e18-base), summing each leg's trusted-or-capped value
  */
 export function calculateLiquidityUSD(
@@ -339,6 +354,7 @@ export function calculateLiquidityUSD(
   token0Price: bigint,
   token1Price: bigint,
   chainId: number,
+  v2?: { readonly isStable: boolean },
 ): bigint {
   const usd0 = cappedLegUSD(
     amount0,
@@ -356,7 +372,41 @@ export function calculateLiquidityUSD(
     token1Price,
     chainId,
   );
-  return usd0 + usd1;
+  return v2 ? boundV2LegsUSD(usd0, usd1, v2.isStable) : usd0 + usd1;
+}
+
+/**
+ * Sum of a V2 pool's two USD legs, with each leg counted at no more than a
+ * fixed multiple of the other (ADR 0011): 10x for a volatile pool, 100x for a
+ * stable one.
+ *
+ * A V2 pool holds its two tokens at equal value at its own price, so legs that
+ * differ by more than the multiple mean a stored price is off the pool's price
+ * by that factor: a drained pool whose token is still valued at an old price
+ * (FLOCK/DGLD on Base, $28.5M on $0.50 of FLOCK), or a one-hour price spike.
+ * The bound is downward-only and uses the pool's other side as the witness, so
+ * it needs no anchor token and no minimum reserve.
+ *
+ * A leg worth 0 (untrusted or unpriced token) is no witness: the other leg is
+ * returned as it is, as before.
+ *
+ * Pure: no reads, no writes.
+ *
+ * @param usd0 - Token0 leg in USD (1e18-base), already trust-gated
+ * @param usd1 - Token1 leg in USD (1e18-base), already trust-gated
+ * @param isStable - Whether the pool uses the stable curve
+ * @returns The bounded total in USD (1e18-base)
+ */
+export function boundV2LegsUSD(
+  usd0: bigint,
+  usd1: bigint,
+  isStable: boolean,
+): bigint {
+  if (usd0 <= 0n || usd1 <= 0n) return usd0 + usd1;
+  const bound = isStable ? V2_STABLE_LEG_BOUND : V2_VOLATILE_LEG_BOUND;
+  const cap0 = usd1 * bound;
+  const cap1 = usd0 * bound;
+  return (usd0 < cap0 ? usd0 : cap0) + (usd1 < cap1 ? usd1 : cap1);
 }
 
 /**

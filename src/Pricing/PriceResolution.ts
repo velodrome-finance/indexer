@@ -5,6 +5,7 @@ import {
 } from "../Snapshots/TokenPriceSnapshot";
 import {
   COUNTERPARTY_FRESHNESS_MS,
+  EXTREME_PRICE_JUMP,
   ONE_USD,
   PRICE_CARRY_WINDOW_MS,
   PRICE_REFRESH_INTERVAL_MS,
@@ -49,7 +50,9 @@ export function isCounterpartyPriceFresh(
  *   yet, so the source's own pool was read on its chain over RPC
  *   (`getCanonicalSourceRpcPrice`, ADR 0010; `seedHourMs` = the time of the
  *   source block read, `poolId` / `depthUSD` = the source chain's pool)
- * - `none`: nothing qualified
+ * - `none`: nothing qualified. `collapsed` is set when one of the token's own
+ *   pools shows that its stored price no longer holds (`showsPriceCollapse`,
+ *   ADR 0011): the price is then dropped instead of carried
  */
 export type PriceResolution =
   | { readonly kind: "override" }
@@ -84,7 +87,7 @@ export type PriceResolution =
       /** That pool's stablecoin-side depth at the block, USD 1e18-base. */
       readonly depthUSD: bigint;
     }
-  | { readonly kind: "none" };
+  | { readonly kind: "none"; readonly collapsed?: boolean };
 
 /** The token write and snapshot provenance a resolution produces. */
 export interface AppliedPrice {
@@ -134,6 +137,36 @@ export function isPriceRefreshDue(
 }
 
 /**
+ * Whether `priceUSD` is an extreme rise over the token's stored price right
+ * after a successful refresh (ADR 0011): the stored price is positive, the
+ * token's previous refresh attempt was a success (its two clocks are equal;
+ * a carried or held refresh leaves the success clock behind), and the new
+ * price is at least {@link EXTREME_PRICE_JUMP} times the stored one.
+ *
+ * @param token - The token as stored before this refresh
+ * @param priceUSD - The price this refresh found (1e18-base USD)
+ * @returns true when the price should be held back for this refresh
+ */
+export function isExtremeJumpAfterSuccess(
+  token: Pick<
+    Token,
+    "pricePerUSDNew" | "lastUpdatedTimestamp" | "lastSuccessfulPriceTimestamp"
+  >,
+  priceUSD: bigint,
+): boolean {
+  if (token.pricePerUSDNew <= 0n) return false;
+  const lastSuccess = token.lastSuccessfulPriceTimestamp;
+  if (
+    lastSuccess === undefined ||
+    token.lastUpdatedTimestamp === undefined ||
+    lastSuccess.getTime() !== token.lastUpdatedTimestamp.getTime()
+  ) {
+    return false;
+  }
+  return priceUSD >= token.pricePerUSDNew * EXTREME_PRICE_JUMP;
+}
+
+/**
  * Applies a refresh's resolution to the token, enforcing the two-clock rule
  * (#694):
  *
@@ -149,7 +182,16 @@ export function isPriceRefreshDue(
  * success is under {@link PRICE_CARRY_WINDOW_MS} old, so missing data never
  * zeroes a good price; past the window it drops to 0 (`unpriced`) so a token
  * whose liquidity has left stops inflating TVL. The window is the same for
- * every tier. `override` zeroes the price without touching the success clock.
+ * every tier. A `none` marked `collapsed` drops to 0 at once: the token's own
+ * pool shows the last price is gone (ADR 0011). `override` zeroes the price
+ * without touching the success clock.
+ *
+ * A found price of {@link EXTREME_PRICE_JUMP} times the stored one or more is
+ * held back once (ADR 0011): when the previous refresh was itself a success,
+ * this refresh keeps the stored price (`carried`) and does not advance the
+ * success clock, so the next refresh, no longer following a success, accepts
+ * what it finds. A real rise of that size therefore lands one refresh late; a
+ * single extreme pool state never lands.
  *
  * Pure: no reads, no writes.
  *
@@ -174,6 +216,20 @@ export function applyPriceResolution(
     lastUpdatedTimestamp: now,
     lastSuccessfulPriceTimestamp: now,
   });
+
+  if (
+    (resolution.kind === "pool" ||
+      resolution.kind === "seed" ||
+      resolution.kind === "snapshot" ||
+      resolution.kind === "rpc") &&
+    isExtremeJumpAfterSuccess(token, resolution.priceUSD)
+  ) {
+    // Held back once: keep the stored price, leave the success clock alone.
+    return {
+      token: { ...token, lastUpdatedTimestamp: now },
+      priceSource: PRICE_SOURCE.CARRIED,
+    };
+  }
 
   switch (resolution.kind) {
     case "override":
@@ -227,6 +283,7 @@ export function applyPriceResolution(
     case "none": {
       const lastSuccess = token.lastSuccessfulPriceTimestamp;
       const carry =
+        !resolution.collapsed &&
         token.pricePerUSDNew > 0n &&
         lastSuccess !== undefined &&
         blockTimestampMs - lastSuccess.getTime() < PRICE_CARRY_WINDOW_MS;

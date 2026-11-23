@@ -6,6 +6,7 @@ import { poolSpotPrice0 } from "../PoolPriceRatio";
 import {
   MAX_ACCEPTED_PRICE,
   MAX_PRICING_POOL_VALUE_IMBALANCE,
+  PRICE_COLLAPSE_RATIO,
   PRICING_TIER,
   getPricingTier,
 } from "./PricingConfig";
@@ -159,6 +160,44 @@ export function selectPricingCandidate(
     if (!best || candidate.depthUSD > best.depthUSD) best = candidate;
   }
   return best;
+}
+
+/**
+ * Whether a token's own direct pools show that its stored price no longer
+ * holds (ADR 0011): some candidate values the token at less than a
+ * {@link PRICE_COLLAPSE_RATIO}-th of the stored price, and that pool holds at
+ * least `minDepthUSD` of the token when it is valued at the stored price.
+ *
+ * The second condition is what makes the pool a witness: if the stored price
+ * were right, that much of the token would be for sale at a tenth of it. A
+ * dust pool with an old ratio holds too little to count, and a thin pool that
+ * merely fell under the depth floor prices the token close to the stored
+ * price. Used only when nothing qualified, to decide between carrying the
+ * stored price and dropping it; it never sets a price.
+ *
+ * Pure: no reads, no writes.
+ *
+ * @param storedPriceUSD - The token's stored price (1e18-base USD)
+ * @param candidates - The token's direct pool candidates (qualifying or not)
+ * @param minDepthUSD - The chain's minimum pricing depth (1e18-base USD)
+ * @returns true when a pool shows the stored price has collapsed
+ */
+export function showsPriceCollapse(
+  storedPriceUSD: bigint,
+  candidates: readonly PricingCandidate[],
+  minDepthUSD: bigint,
+): boolean {
+  if (storedPriceUSD <= 0n) return false;
+  for (const candidate of candidates) {
+    if (candidate.priceUSD <= 0n) continue;
+    if (candidate.priceUSD * PRICE_COLLAPSE_RATIO >= storedPriceUSD) continue;
+    // The pool's token side at the stored price: its side at the candidate
+    // price, rescaled.
+    const sideAtStoredPrice =
+      (candidate.targetSideUSD * storedPriceUSD) / candidate.priceUSD;
+    if (sideAtStoredPrice >= minDepthUSD) return true;
+  }
+  return false;
 }
 
 /**

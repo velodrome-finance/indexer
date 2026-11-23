@@ -342,22 +342,63 @@ describe("PriceOracle", () => {
       };
 
       it("carries the last price when no pool qualifies", async () => {
+        // The only pool is under the depth floor and prices X at $0.20, close
+        // to the stored $0.25: no sign that the stored price is gone.
         const lastSuccess = NOW - 3 * DAY_S;
+        const stored = USD(1) / 4n;
         const store = opStore({
-          tokens: [makeToken(OP, OP_TOKEN_X, 18n, USD(7), lastSuccess)],
+          tokens: [makeToken(OP, OP_TOKEN_X, 18n, stored, lastSuccess)],
           pricingPools: onlyShallowPool,
         });
         const x = await refresh(store, OP, OP_TOKEN_X);
-        expect(x.pricePerUSDNew).toBe(USD(7));
+        expect(x.pricePerUSDNew).toBe(stored);
         expect(x.lastUpdatedTimestamp).toEqual(new Date(NOW * 1000));
         expect(x.lastSuccessfulPriceTimestamp).toEqual(
           new Date(lastSuccess * 1000),
         );
         expect(snapshotsFor(store, OP_TOKEN_X)[0]).toMatchObject({
           priceSource: "carried",
-          pricePerUSDNew: USD(7),
+          pricePerUSDNew: stored,
           pricingPoolId: undefined,
         });
+      });
+
+      it("drops the price at once when the token's own pool shows it has collapsed (ADR 0011)", async () => {
+        // Stored $7; the pool prices X at $0.20 (35x lower) and holds 10,000 X,
+        // $70K at the stored price: far more than the $5K floor. If $7 were
+        // right, that much X would be for sale at a thirty-fifth of it.
+        const store = opStore({
+          tokens: [makeToken(OP, OP_TOKEN_X, 18n, USD(7), NOW - 3 * DAY_S)],
+          pricingPools: onlyShallowPool,
+        });
+        const x = await refresh(store, OP, OP_TOKEN_X);
+        expect(x.pricePerUSDNew).toBe(0n);
+        expect(x.lastSuccessfulPriceTimestamp).toEqual(
+          new Date((NOW - 3 * DAY_S) * 1000),
+        );
+        expect(snapshotsFor(store, OP_TOKEN_X)[0]).toMatchObject({
+          priceSource: "unpriced",
+          pricePerUSDNew: 0n,
+        });
+      });
+
+      it("still carries when the low-priced pool holds too little of the token to be a witness", async () => {
+        // Same $0.20 pool price against a stored $7, but only 500 X in it:
+        // $3,500 at the stored price, under the $5K floor.
+        const store = opStore({
+          tokens: [makeToken(OP, OP_TOKEN_X, 18n, USD(7), NOW - 3 * DAY_S)],
+          // Replaces the standard USDC / X pool (same id, later entry wins).
+          extraPools: [
+            makePool(OP, P_X_USDC, OP_USDC, OP_TOKEN_X, {
+              reserve0: 100n * 10n ** 6n,
+              reserve1: 500n * E18,
+            }),
+          ],
+          pricingPools: onlyShallowPool,
+        });
+        const x = await refresh(store, OP, OP_TOKEN_X);
+        expect(x.pricePerUSDNew).toBe(USD(7));
+        expect(snapshotsFor(store, OP_TOKEN_X)[0].priceSource).toBe("carried");
       });
 
       it("carries when the counterparty has no price", async () => {
@@ -376,7 +417,9 @@ describe("PriceOracle", () => {
 
       it("drops to 0 after 7 days without a successful price", async () => {
         const store = opStore({
-          tokens: [makeToken(OP, OP_TOKEN_X, 18n, USD(7), NOW - 7 * DAY_S)],
+          tokens: [
+            makeToken(OP, OP_TOKEN_X, 18n, USD(1) / 4n, NOW - 7 * DAY_S),
+          ],
           pricingPools: onlyShallowPool,
         });
         const x = await refresh(store, OP, OP_TOKEN_X);
@@ -659,13 +702,16 @@ describe("PriceOracle", () => {
       // hour is $4,438.642991 and Optimism VELO's $0.045575.
       const SEED_HOUR = 1_759_996_800;
       const T = SEED_HOUR + 1800;
-      const SEED_WETH = 4_438_642_991n * 10n ** 12n;
+      const SEED_WETH = 4_428_440_070n * 10n ** 12n;
       const LISK_WETH = OP_WETH;
       const P_WETH_USDT = addr(0xc1);
 
       function seedStore(opts: {
         sourceAt?: number; // undefined = no Optimism WETH row (never read)
-        pool?: boolean; // a $1,300 USDT / 0.5 WETH pool (qualifies on Lisk)
+        // A Lisk USDT / WETH pool at $2,600: true = $13,000 deep (above the $10K
+        // bar under which the canonical source is preferred, ADR 0011), "thin" =
+        // $1,300 deep (qualifies on Lisk, but under that bar).
+        pool?: boolean | "thin";
         at?: number;
       }) {
         const at = opts.at ?? T;
@@ -684,8 +730,9 @@ describe("PriceOracle", () => {
           pools: opts.pool
             ? [
                 makePool(LISK, P_WETH_USDT, LISK_USDT, LISK_WETH, {
-                  reserve0: 1_300n * 10n ** 6n,
-                  reserve1: E18 / 2n,
+                  reserve0:
+                    (opts.pool === "thin" ? 1_300n : 13_000n) * 10n ** 6n,
+                  reserve1: opts.pool === "thin" ? E18 / 2n : 5n * E18,
                 }),
               ]
             : [],
@@ -719,15 +766,36 @@ describe("PriceOracle", () => {
         },
       );
 
-      it("a qualifying local pool beats the seed", async () => {
+      it("a local pool of $10K depth or more beats the seed", async () => {
         const store = seedStore({ sourceAt: T + 90 * DAY_S, pool: true });
         const weth = await refresh(store, LISK, LISK_WETH, T);
         expect(weth.pricePerUSDNew).toBe(USD(2_600));
         expect(store.snapshots.at(-1)?.priceSource).toBe("pool");
       });
 
+      it("the seed beats a qualifying but thin local pool (ADR 0011)", async () => {
+        const store = seedStore({ pool: "thin" });
+        const weth = await refresh(store, LISK, LISK_WETH, T);
+        expect(weth.pricePerUSDNew).toBe(SEED_WETH);
+        expect(store.snapshots.at(-1)).toMatchObject({
+          priceSource: "canonical-seed",
+          pricingPoolId: undefined,
+        });
+      });
+
+      it("a thin local pool still prices the token where the source has no price", async () => {
+        const at = 1_672_534_800; // 2023-01-01 01:00, before the seed starts
+        const store = seedStore({ pool: "thin", at });
+        const weth = await refresh(store, LISK, LISK_WETH, at);
+        expect(weth.pricePerUSDNew).toBe(USD(2_600));
+        expect(store.snapshots.at(-1)).toMatchObject({
+          priceSource: "pool",
+          pricingPoolId: PoolId(LISK, P_WETH_USDT),
+        });
+      });
+
       it("outside the seed's range behaves as before (carry)", async () => {
-        const at = 1_700_000_000; // 2023-11, before the seed starts
+        const at = 1_672_534_800; // 2023-01-01 01:00, before the seed starts
         const store = seedStore({ sourceAt: at + 90 * DAY_S, at });
         const weth = await refresh(store, LISK, LISK_WETH, at);
         expect(weth.pricePerUSDNew).toBe(USD(2_000));
@@ -751,7 +819,7 @@ describe("PriceOracle", () => {
           tokens: [makeToken(LISK, XVELO, 18n, 0n, T - DAY_S)],
         });
         const xvelo = await refresh(store, LISK, XVELO, T);
-        expect(xvelo.pricePerUSDNew).toBe(45_575_000_000_000_000n);
+        expect(xvelo.pricePerUSDNew).toBe(45_886_354_000_000_000n);
         expect(store.snapshots.at(-1)).toMatchObject({
           priceSource: "canonical-seed",
           pricingSourceTokenId: TokenId(OP, OP_VELO),

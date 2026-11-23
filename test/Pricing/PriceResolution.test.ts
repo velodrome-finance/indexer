@@ -1,10 +1,12 @@
 import {
   applyPriceResolution,
   isCounterpartyPriceFresh,
+  isExtremeJumpAfterSuccess,
   isPriceRefreshDue,
 } from "../../src/Pricing/PriceResolution";
 import {
   COUNTERPARTY_FRESHNESS_MS,
+  EXTREME_PRICE_JUMP,
   ONE_USD,
 } from "../../src/Pricing/PricingConfig";
 import {
@@ -50,6 +52,157 @@ describe("PriceResolution", () => {
     const now = HOUR_START_S + 10 * DAY_S;
     const nowMs = now * 1000;
     const priced = makeToken(OP, OP_TOKEN_X, 18n, USD(3), now - 2 * DAY_S);
+
+    describe("a collapsed price is dropped, not carried (ADR 0011)", () => {
+      it("none + collapsed: 0 at once, success clock untouched", () => {
+        const applied = applyPriceResolution(
+          { ...priced, pricingDepthUSD: USD(9) },
+          { kind: "none", collapsed: true },
+          nowMs,
+        );
+        expect(applied.token.pricePerUSDNew).toBe(0n);
+        expect(applied.token.pricingDepthUSD).toBeUndefined();
+        expect(applied.token.lastUpdatedTimestamp).toEqual(at(now));
+        expect(applied.token.lastSuccessfulPriceTimestamp).toEqual(
+          at(now - 2 * DAY_S),
+        );
+        expect(applied.priceSource).toBe("unpriced");
+      });
+
+      it("none without the flag still carries inside the window", () => {
+        const applied = applyPriceResolution(priced, { kind: "none" }, nowMs);
+        expect(applied.token.pricePerUSDNew).toBe(USD(3));
+        expect(applied.priceSource).toBe("carried");
+      });
+    });
+
+    describe("an extreme rise is held back once (ADR 0011)", () => {
+      // BNKR on Base, 2025-02-24: $0.00036007 at 12:04, $29,556.88 at 13:00
+      // from one extreme pool state, $0.00032356 at 14:00.
+      const BNKR_BEFORE = 360_070_000_000_000n;
+      const BNKR_SPIKE = 29_556_881_700_000_000_000_000n;
+      const BNKR_AFTER = 323_560_000_000_000n;
+      const justPriced = makeToken(
+        OP,
+        OP_TOKEN_X,
+        18n,
+        BNKR_BEFORE,
+        now - HOUR_S,
+        { pricingDepthUSD: USD(10_075) },
+      );
+      const pool = (priceUSD: bigint) =>
+        ({
+          kind: "pool",
+          priceUSD,
+          sourceId: "8453-0xPool",
+          depthUSD: USD(10_052),
+        }) as const;
+
+      it("keeps the stored price for that refresh and leaves the success clock behind", () => {
+        const held = applyPriceResolution(justPriced, pool(BNKR_SPIKE), nowMs);
+        expect(held.token.pricePerUSDNew).toBe(BNKR_BEFORE);
+        expect(held.token.pricingDepthUSD).toBe(USD(10_075));
+        expect(held.token.lastUpdatedTimestamp).toEqual(at(now));
+        expect(held.token.lastSuccessfulPriceTimestamp).toEqual(
+          at(now - HOUR_S),
+        );
+        expect(held.priceSource).toBe("carried");
+        expect(held.pricingPoolId).toBeUndefined();
+      });
+
+      it("the next refresh takes the normal price again (the spike never lands)", () => {
+        const held = applyPriceResolution(justPriced, pool(BNKR_SPIKE), nowMs);
+        const next = applyPriceResolution(
+          held.token,
+          pool(BNKR_AFTER),
+          nowMs + HOUR_S * 1000,
+        );
+        expect(next.token.pricePerUSDNew).toBe(BNKR_AFTER);
+        expect(next.priceSource).toBe("pool");
+      });
+
+      it("a rise that is still there at the next refresh is accepted then", () => {
+        const held = applyPriceResolution(justPriced, pool(BNKR_SPIKE), nowMs);
+        const next = applyPriceResolution(
+          held.token,
+          pool(BNKR_SPIKE),
+          nowMs + HOUR_S * 1000,
+        );
+        expect(next.token.pricePerUSDNew).toBe(BNKR_SPIKE);
+        expect(next.priceSource).toBe("pool");
+        expect(next.token.lastSuccessfulPriceTimestamp).toEqual(
+          at(now + HOUR_S),
+        );
+      });
+
+      it("accepts the largest genuine one-hour rise of the 2026-11 sync at once (10,204x)", () => {
+        // A launch token leaving its placeholder price: $0.00000001 -> $0.000102041.
+        const launch = makeToken(
+          OP,
+          OP_TOKEN_X,
+          18n,
+          10_000_000_000n,
+          now - HOUR_S,
+        );
+        const applied = applyPriceResolution(
+          launch,
+          pool(102_041_000_000_000n),
+          nowMs,
+        );
+        expect(applied.token.pricePerUSDNew).toBe(102_041_000_000_000n);
+        expect(applied.priceSource).toBe("pool");
+      });
+
+      it("is exact at the threshold and upward only", () => {
+        const base = makeToken(OP, OP_TOKEN_X, 18n, USD(1), now - HOUR_S);
+        expect(
+          isExtremeJumpAfterSuccess(base, USD(1) * EXTREME_PRICE_JUMP - 1n),
+        ).toBe(false);
+        expect(
+          isExtremeJumpAfterSuccess(base, USD(1) * EXTREME_PRICE_JUMP),
+        ).toBe(true);
+        // A fall of any size is taken at once.
+        const fallen = applyPriceResolution(base, pool(1n), nowMs);
+        expect(fallen.token.pricePerUSDNew).toBe(1n);
+        expect(fallen.priceSource).toBe("pool");
+      });
+
+      it("does not hold when the previous refresh was not a success, or there is no stored price", () => {
+        // Carrying: the success clock is behind the refresh clock.
+        const carrying = {
+          ...justPriced,
+          lastSuccessfulPriceTimestamp: at(now - 3 * HOUR_S),
+        };
+        expect(isExtremeJumpAfterSuccess(carrying, BNKR_SPIKE)).toBe(false);
+        const unpriced = makeToken(OP, OP_TOKEN_X, 18n, 0n, now - HOUR_S);
+        expect(isExtremeJumpAfterSuccess(unpriced, BNKR_SPIKE)).toBe(false);
+        expect(
+          applyPriceResolution(unpriced, pool(BNKR_SPIKE), nowMs).token
+            .pricePerUSDNew,
+        ).toBe(BNKR_SPIKE);
+      });
+
+      it("applies to the canonical kinds as well, never to a pinned token", () => {
+        const seedHourMs = (now - HOUR_S) * 1000;
+        const held = applyPriceResolution(
+          justPriced,
+          {
+            kind: "seed",
+            priceUSD: BNKR_SPIKE,
+            sourceId: "10-0xSRC",
+            seedHourMs,
+          },
+          nowMs,
+        );
+        expect(held.priceSource).toBe("carried");
+        expect(held.token.pricePerUSDNew).toBe(BNKR_BEFORE);
+
+        const dust = makeToken(OP, OP_TOKEN_X, 6n, 1n, now - HOUR_S);
+        const pinned = applyPriceResolution(dust, { kind: "pinned" }, nowMs);
+        expect(pinned.token.pricePerUSDNew).toBe(ONE_USD);
+        expect(pinned.priceSource).toBe("pinned");
+      });
+    });
 
     it("pinned: $1 and both clocks advance", () => {
       const { token, priceSource } = applyPriceResolution(

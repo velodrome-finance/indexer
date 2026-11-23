@@ -75,7 +75,10 @@ function liskStore(opts: {
   at?: number;
   respond?: Responder;
   snapshot?: boolean; // the snapshot effect has the hour
-  pool?: boolean; // a qualifying $1,300 USDT / 0.5 WETH pool ($2,600)
+  // A Lisk USDT / WETH pool at $2,600: true = $13,000 deep (above the $10K
+  // bar under which the canonical source is preferred, ADR 0011), "thin" =
+  // $1,300 deep (qualifies on Lisk, but under that bar).
+  pool?: boolean | "thin";
 }) {
   const at = opts.at ?? T;
   return createPricingStore({
@@ -86,8 +89,8 @@ function liskStore(opts: {
     pools: opts.pool
       ? [
           makePool(LISK, P_WETH_USDT, LISK_USDT, LISK_WETH, {
-            reserve0: 1_300n * 10n ** 6n,
-            reserve1: E18 / 2n,
+            reserve0: (opts.pool === "thin" ? 1_300n : 13_000n) * 10n ** 6n,
+            reserve1: opts.pool === "thin" ? E18 / 2n : 5n * E18,
           }),
         ]
       : [],
@@ -164,7 +167,7 @@ describe("canonical RPC price in refreshTokenPrice (ADR 0010)", () => {
     expect(store.canonicalSourceRpcPriceCalls).toEqual([]);
   });
 
-  it("is not asked where the seed has the hour, or a local pool qualifies", async () => {
+  it("is not asked where the seed has the hour, or a local pool of $10K depth or more qualifies", async () => {
     const seeded = liskStore({ at: SEED_T });
     await refresh(seeded, LISK, LISK_WETH, SEED_T);
     expect(seeded.snapshots.at(-1)?.priceSource).toBe("canonical-seed");
@@ -174,6 +177,18 @@ describe("canonical RPC price in refreshTokenPrice (ADR 0010)", () => {
     await refresh(local, LISK, LISK_WETH, T);
     expect(local.snapshots.at(-1)?.priceSource).toBe("pool");
     expect(local.canonicalSourceRpcPriceCalls).toEqual([]);
+  });
+
+  it("beats a qualifying but thin local pool, which prices the token only while the read has no answer (ADR 0011)", async () => {
+    const answered = liskStore({ pool: "thin" });
+    const weth = await refresh(answered, LISK, LISK_WETH, T);
+    expect(weth.pricePerUSDNew).toBe(RPC_PRICE);
+    expect(answered.snapshots.at(-1)?.priceSource).toBe("canonical-rpc");
+
+    const unanswered = liskStore({ pool: "thin", respond: pending });
+    const local = await refresh(unanswered, LISK, LISK_WETH, T);
+    expect(local.pricePerUSDNew).toBe(USD(2_600));
+    expect(unanswered.snapshots.at(-1)?.priceSource).toBe("pool");
   });
 
   it("is asked without ClickHouse settings (the snapshot effect is off)", async () => {

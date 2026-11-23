@@ -620,7 +620,9 @@ const CANONICAL_SOURCES: ReadonlyArray<{
   targets: ReadonlyArray<CanonicalSource>;
 }> = [
   {
-    // rsETH on Swell -> wrsETH on Base (Aerodrome wrsETH/WETH pool prices it cleanly)
+    // rsETH on Swell -> wrsETH on Base (Aerodrome wrsETH/WETH pool prices it cleanly).
+    // wrsETH on Optimism added in ADR 0011 (no qualifying pool in 54% of its
+    // hours; -0.6% / +0.5% against Base over 5,878 common hours).
     source: {
       chainId: 8453,
       address: toChecksumAddress("0xEDfa23602D0EC14714057867A78d01e94176BEA0"),
@@ -630,6 +632,12 @@ const CANONICAL_SOURCES: ReadonlyArray<{
         chainId: 1923,
         address: toChecksumAddress(
           "0xc3eaCf0612346366Db554c991D7858716db09f58",
+        ),
+      },
+      {
+        chainId: 10,
+        address: toChecksumAddress(
+          "0x87eEE96D50Fb761AD85B1c982d28A042169d61b1",
         ),
       },
     ],
@@ -654,31 +662,22 @@ const CANONICAL_SOURCES: ReadonlyArray<{
     ],
   },
   {
-    // Issue #721 follow-up: ezETH on Swell/Ink -> ezETH on Optimism.
-    // Renzo's ezETH is deployed at the same address across chains
-    // (`0x2416092f143378750bb29b79eD961ab195CcEea5`). Optimism's local oracle
-    // prices it cleanly (~$2.5K); Swell reports $257 (~10x deflation) and Ink
-    // reports $0. Mode prices cleanly locally (~$2.4K) so no rebind needed;
-    // Fraxtal/Base ezETH entries are stale (no fresh exposure today).
-    // Source chain is Optimism (its ezETH market prices cleanly).
+    // ezETH on Optimism, Fraxtal, Swell and Ink -> ezETH on Base. Renzo's
+    // ezETH is deployed at the same address on every chain
+    // (`0x2416092f143378750bb29b79eD961ab195CcEea5`). History: Swell and Ink
+    // were mapped to Optimism (issue #721). ADR 0011 moved the source to
+    // Base: on the 2026-11 full sync Base priced ezETH from a pool in every
+    // hour it traded (median depth $296k), while Optimism had no qualifying
+    // pool in 27% of its hours and Fraxtal in 84%. Optimism and Base agreed
+    // within -0.3% / +0.4% (5th / 95th percentile) over 7,437 common hours.
     source: {
-      chainId: 10,
+      chainId: 8453,
       address: toChecksumAddress("0x2416092f143378750bb29b79eD961ab195CcEea5"),
     },
-    targets: [
-      {
-        chainId: 1923,
-        address: toChecksumAddress(
-          "0x2416092f143378750bb29b79eD961ab195CcEea5",
-        ),
-      },
-      {
-        chainId: 57073,
-        address: toChecksumAddress(
-          "0x2416092f143378750bb29b79eD961ab195CcEea5",
-        ),
-      },
-    ],
+    targets: ([10, 252, 1923, 57073] as const).map((chainId) => ({
+      chainId,
+      address: toChecksumAddress("0x2416092f143378750bb29b79eD961ab195CcEea5"),
+    })),
   },
   {
     // WETH on every leaf chain whose `weth` constant is canonical ETH 1:1 ->
@@ -748,6 +747,109 @@ const CANONICAL_SOURCES: ReadonlyArray<{
       { chainId: 4663, address: "0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73" },
       { chainId: 5042, address: "0x128cC466B61f542da60c70e3aA11c10e19B84EDB" },
     ].map((t) => ({ ...t, address: toChecksumAddress(t.address) })),
+  },
+  // ADR 0011: bridged tokens whose own chain's pools thinned out. Each pair
+  // was accepted only when the two prices agreed over at least 250 common
+  // pool-priced hours of the 2026-11 full sync (median within 0.7%, 5th and
+  // 95th percentile within 2%) and the source was priced from a pool in at
+  // least 95% of the hours since it first traded. The figures are the share of
+  // the target's hours without a qualifying pool, and the 5th / 95th
+  // percentile of target price / source price.
+  {
+    // wstETH -> Optimism wstETH. Fraxtal 89%, 0.996 / 1.020 (552 hours);
+    // Swell 82%, 0.983 / 1.010 (255 hours).
+    source: {
+      chainId: 10,
+      address: toChecksumAddress("0x1F32b1c2345538c0c6f582fCB022739c4A194Ebb"),
+    },
+    targets: [
+      { chainId: 252, address: "0x748e54072189Ec8540cD58A078404ebFDc2aACeA" },
+      { chainId: 1923, address: "0x7c98E0779EB5924b3ba8cE3B17648539ed5b0Ecc" },
+    ].map((t) => ({ ...t, address: toChecksumAddress(t.address) })),
+  },
+  {
+    // WBTC -> Optimism WBTC. Unichain 69%, 0.997 / 1.001 (1,997 hours);
+    // Mode 78%, 0.983 / 1.007 (645 hours).
+    source: {
+      chainId: 10,
+      address: toChecksumAddress("0x68f180fcCe6836688e9084f035309E29Bf0A2095"),
+    },
+    targets: [
+      { chainId: 130, address: "0x927B51f251480a681271180DA4de28D44EC4AfB8" },
+      { chainId: 34443, address: "0xcDd475325D6F564d27247D1DddBb0DAc6fA0a5CF" },
+    ].map((t) => ({ ...t, address: toChecksumAddress(t.address) })),
+  },
+  {
+    // cbETH on Optimism -> Base cbETH. 62%, 0.997 / 1.002 (2,516 hours).
+    source: {
+      chainId: 8453,
+      address: toChecksumAddress("0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22"),
+    },
+    targets: [
+      {
+        chainId: 10,
+        address: toChecksumAddress(
+          "0xadDb6A0412DE1BA0F936DCaeb8Aaa24578dcF3B2",
+        ),
+      },
+    ],
+  },
+  {
+    // weETH -> Base weETH. Optimism 15%, 0.989 / 1.006 (8,155 hours);
+    // Swell 20%, 0.989 / 1.006 (3,408 hours).
+    source: {
+      chainId: 8453,
+      address: toChecksumAddress("0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A"),
+    },
+    targets: [
+      { chainId: 10, address: "0x5A7fACB970D094B6C7FF1df0eA68D99E6e73CBFF" },
+      { chainId: 1923, address: "0xA6cB988942610f6731e664379D15fFcfBf282b44" },
+    ].map((t) => ({ ...t, address: toChecksumAddress(t.address) })),
+  },
+  {
+    // EURC on Optimism -> Base EURC. 18%, 0.999 / 1.002 (4,140 hours).
+    source: {
+      chainId: 8453,
+      address: toChecksumAddress("0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42"),
+    },
+    targets: [
+      {
+        chainId: 10,
+        address: toChecksumAddress(
+          "0xDCB612005417Dc906fF72c87DF732e5a90D49e11",
+        ),
+      },
+    ],
+  },
+  {
+    // USD+ on Optimism -> Base USD+. 14%, 0.995 / 1.007 (17,555 hours).
+    source: {
+      chainId: 8453,
+      address: toChecksumAddress("0xB79DD08EA68A908A97220C76d19A6aA9cBDE4376"),
+    },
+    targets: [
+      {
+        chainId: 10,
+        address: toChecksumAddress(
+          "0x73cb180bf0521828d8849bc8CF2B920918e23032",
+        ),
+      },
+    ],
+  },
+  {
+    // SNX on Base -> Optimism SNX. 21%, 0.983 / 1.006 (15,949 hours).
+    source: {
+      chainId: 10,
+      address: toChecksumAddress("0x8700dAec35aF8Ff88c16BdF0418774CB3D7599B4"),
+    },
+    targets: [
+      {
+        chainId: 8453,
+        address: toChecksumAddress(
+          "0x22e6966B799c4D5B13BE962E1D117b56327FDa66",
+        ),
+      },
+    ],
   },
   {
     // xAERO (each Aero leaf chain's emission receipt token, redeemable 1:1 for

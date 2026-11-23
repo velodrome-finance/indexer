@@ -9,6 +9,7 @@ import { TEN_TO_THE_18_BI, TokenId, toChecksumAddress } from "../src/Constants";
 import type { handlerContext } from "../src/EntityTypes";
 import type { Pool } from "../src/EntityTypes";
 import {
+  boundV2LegsUSD,
   calculateLiquidityUSD,
   calculatePositionAmountsFromLiquidity,
   calculateTotalUSD,
@@ -406,6 +407,137 @@ describe("Helpers", () => {
       expect(result).toBe(
         calculateTotalUSD(lfiReserve, otherReserve, lfi, other, BASE),
       );
+    });
+  });
+
+  describe("V2 leg bound (ADR 0011)", () => {
+    const { createMockToken } = setupCommon();
+    const BASE = 8453;
+    const FLOCK = toChecksumAddress(
+      "0x5aB3D4c385B400F3aBB49e80DE2fAF6a88A7B691",
+    );
+    const DGLD = toChecksumAddress(
+      "0xd02f50E1017F493ffFFa70c8fCf09e349e11d6c9",
+    );
+    const E18 = TEN_TO_THE_18_BI;
+    const usd = (n: bigint) => n * E18;
+    const mk = (address: string, pricePerUSDNew: bigint): Token =>
+      createMockToken({
+        id: TokenId(BASE, address),
+        address: address as `0x${string}`,
+        chainId: BASE,
+        decimals: 18n,
+        pricePerUSDNew,
+        isWhitelisted: true,
+      });
+
+    describe("boundV2LegsUSD", () => {
+      it("leaves legs within the bound alone", () => {
+        expect(boundV2LegsUSD(usd(100n), usd(100n), false)).toBe(usd(200n));
+        expect(boundV2LegsUSD(usd(1_000n), usd(100n), false)).toBe(usd(1_100n));
+      });
+
+      it("counts the larger leg of a volatile pool at 10x the smaller", () => {
+        expect(boundV2LegsUSD(usd(1_001n), usd(100n), false)).toBe(usd(1_100n));
+        expect(boundV2LegsUSD(usd(3n), usd(28_000_000n), false)).toBe(usd(33n));
+      });
+
+      it("gives a stable pool 100x before it bounds", () => {
+        // A stable pool sits legitimately at 11:1 (jEUR/EURA on Optimism).
+        expect(boundV2LegsUSD(usd(544n), usd(49n), true)).toBe(usd(593n));
+        // A depeg at 29,574:1 (USDC/sUSD on Optimism, 2026-06).
+        expect(boundV2LegsUSD(usd(25n), usd(739_350n), true)).toBe(
+          usd(25n + 2_500n),
+        );
+      });
+
+      it("returns the other leg unchanged when one leg is worth 0", () => {
+        expect(boundV2LegsUSD(0n, usd(28_000_000n), false)).toBe(
+          usd(28_000_000n),
+        );
+        expect(boundV2LegsUSD(usd(5n), 0n, true)).toBe(usd(5n));
+        expect(boundV2LegsUSD(0n, 0n, false)).toBe(0n);
+      });
+    });
+
+    describe("calculateLiquidityUSD with the V2 option", () => {
+      // FLOCK/DGLD on Base, 0x2b1CEd170A3cB7CFB1e21657B4BCc3Dd0594639a, as
+      // synced in 2026-11: 16.67 FLOCK at $0.0356 and 17,933.25 DGLD at
+      // $1,591.61, both whitelisted when the TVL was written.
+      const flock = mk(FLOCK, 35_600_000_000_000_000n);
+      const dgld = mk(DGLD, 1_591_609_835_000_000_000_000n);
+      const flockReserve = 16_670_468_474_126_096_502n;
+      const dgldReserve = 17_933_250_047_493_057_522_268n;
+      const token0Price = 1_075_749_615_274_873_603_936n;
+      const token1Price = 929_584_343_606_278n;
+      const flockLeg = (flockReserve * 35_600_000_000_000_000n) / E18;
+
+      it("values the drained FLOCK/DGLD pool at 11x its FLOCK, not at $28.5M", () => {
+        const unbounded = calculateLiquidityUSD(
+          flockReserve,
+          dgldReserve,
+          flock,
+          dgld,
+          token0Price,
+          token1Price,
+          BASE,
+        );
+        expect(unbounded > usd(28_500_000n)).toBe(true);
+
+        const bounded = calculateLiquidityUSD(
+          flockReserve,
+          dgldReserve,
+          flock,
+          dgld,
+          token0Price,
+          token1Price,
+          BASE,
+          { isStable: false },
+        );
+        expect(bounded).toBe(flockLeg * 11n);
+        expect(bounded < usd(7n)).toBe(true);
+      });
+
+      it("does not change a balanced V2 pool", () => {
+        const a = mk(FLOCK, usd(2n));
+        const b = mk(DGLD, usd(4n));
+        const args = [
+          1_000n * E18,
+          500n * E18,
+          a,
+          b,
+          E18 / 2n,
+          2n * E18,
+          BASE,
+        ] as const;
+        expect(calculateLiquidityUSD(...args, { isStable: false })).toBe(
+          calculateLiquidityUSD(...args),
+        );
+        expect(calculateLiquidityUSD(...args)).toBe(usd(4_000n));
+      });
+
+      it("keeps the single trusted leg when the other token is untrusted", () => {
+        const untrusted = createMockToken({
+          id: TokenId(BASE, DGLD),
+          address: DGLD as `0x${string}`,
+          chainId: BASE,
+          decimals: 18n,
+          pricePerUSDNew: usd(1_000n),
+          isWhitelisted: false,
+        });
+        expect(
+          calculateLiquidityUSD(
+            flockReserve,
+            dgldReserve,
+            flock,
+            untrusted,
+            token0Price,
+            token1Price,
+            BASE,
+            { isStable: false },
+          ),
+        ).toBe(flockLeg);
+      });
     });
   });
 

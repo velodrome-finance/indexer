@@ -121,7 +121,7 @@ describe("CanonicalPriceSeed (ADR 0008)", () => {
       for (const key of keys) expect(sources.has(key)).toBe(true);
     });
 
-    it("carries Optimism WETH and VELO at the oracle's hourly values", () => {
+    it("carries Optimism WETH and VELO at the hosted sync's pool-derived hourly values", () => {
       const weth = TokenId(
         10,
         toChecksumAddress("0x4200000000000000000000000000000000000006"),
@@ -131,21 +131,47 @@ describe("CanonicalPriceSeed (ADR 0008)", () => {
         toChecksumAddress("0x9560e827aF36c94D2Ac33a39bCE1Fe78631088Db"),
       );
       expect(lookupCanonicalSeedPrice(weth, ms(START + 1800))?.priceUSD).toBe(
-        4_438_642_991_000_000_000_000n,
+        4_428_440_070_000_000_000_000n,
       );
       expect(lookupCanonicalSeedPrice(velo, ms(START + 1800))?.priceUSD).toBe(
-        45_575_000_000_000_000n,
+        45_886_354_000_000_000n,
       );
       expect(lookupCanonicalSeedPrice(weth, ms(1_727_740_800))?.priceUSD).toBe(
-        2_597_714_561_000_000_000_000n,
+        2_602_645_887_000_000_000_000n,
       );
     });
 
-    it("has no hole longer than the lookback in any series", () => {
-      for (const series of Object.values(SeedJson.sources)) {
+    it("carries every configured canonical source", () => {
+      for (const id of sources) {
+        expect(Object.keys(SeedJson.sources)).toContain(id);
+      }
+    });
+
+    it("has no hole longer than the lookback in the series every leaf chain depends on", () => {
+      // Optimism WETH, Optimism VELO and Base AERO price WETH, XVELO and xAERO
+      // on every leaf chain and trade in every hour. The other sources (LSTs,
+      // BTC wrappers, ADR 0011) have quiet hours: a target then finds no seed
+      // hour and falls through to the snapshot effect, a thin local pool or
+      // its carried price.
+      const always = [
+        TokenId(
+          10,
+          toChecksumAddress("0x4200000000000000000000000000000000000006"),
+        ),
+        TokenId(
+          10,
+          toChecksumAddress("0x9560e827aF36c94D2Ac33a39bCE1Fe78631088Db"),
+        ),
+        TokenId(
+          8453,
+          toChecksumAddress("0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee"),
+        ),
+      ];
+      const all: Record<string, { prices: string }> = SeedJson.sources;
+      for (const id of always) {
         let run = 0;
         let longest = 0;
-        for (const p of series.prices.split(",")) {
+        for (const p of all[id].prices.split(",")) {
           run = p === "" ? run + 1 : 0;
           if (run > longest) longest = run;
         }

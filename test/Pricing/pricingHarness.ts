@@ -42,8 +42,12 @@ export const LISK_USDT = toChecksumAddress(
 export const E18 = 10n ** 18n;
 export const USD = (n: number | bigint): bigint => BigInt(n) * E18;
 
-/** A fixed reference time: 2023-11-14T22:00:00Z, the start of a clock hour. */
-export const HOUR_START_S = 1_700_000_000 - (1_700_000_000 % 3600);
+/**
+ * A fixed reference time: 2023-01-01T00:00:00Z, the start of a clock hour, and
+ * before the first hour of the committed canonical price seed (2023-06-22), so
+ * a test at this time sees no seed price unless it sets one up.
+ */
+export const HOUR_START_S = 1_672_531_200;
 export const HOUR_S = 3600;
 export const DAY_S = 24 * HOUR_S;
 
