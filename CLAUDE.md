@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Multi-chain blockchain indexer for **Velodrome V2** (Optimism) and **Aerodrome** (Base) plus superchain deployments (Celo, Soneium, Ink, Mode, Lisk, Unichain, Fraxtal, Metal, Swell), and for **Aero** (MetaDEX), the merged deployment launched 2026-10-21 on Base, Optimism, Ethereum, Arbitrum, Ink, Robinhood Chain (4663) and Arc (5042). Legacy and Aero pools share one data model (`Pool.deployment` tells them apart, ADR 0005). Built with TypeScript on the **Envio HyperIndex** platform (v3.17). This is **not** a TheGraph subgraph.
+Multi-chain blockchain indexer for **Velodrome V2** (Optimism) and **Aerodrome** (Base) plus superchain deployments (Celo, Soneium, Ink, Mode, Lisk, Unichain, Fraxtal, Metal, Swell), and for **Aero** (MetaDEX), the merged deployment launched 2026-10-21 on Base, Optimism, Ethereum, Arbitrum, Ink, Robinhood Chain (4663) and Arc (5042). Legacy and Aero pools share one data model (`Pool.deployment` tells them apart, ADR 0005). Built with TypeScript on the **Envio HyperIndex** platform (v3.18). This is **not** a TheGraph subgraph.
 
 ## Commands
 
@@ -127,7 +127,7 @@ Token USD prices (`Token.pricePerUSDNew`, 1e18-scaled) are derived from indexed 
 
 ## Storage
 
-Postgres and ClickHouse are both enabled (envio 3.17). The `storage:` block in `config.yaml` marks both backends with `default: true`, so an entity with no `@storage` directive is written to both and read by handlers from Postgres. Three groups are routed explicitly in `schema.graphql`:
+Postgres and ClickHouse are both enabled (envio 3.18). The `storage:` block in `config.yaml` marks both backends with `default: true`, so an entity with no `@storage` directive is written to both and read by handlers from Postgres. Three groups are routed explicitly in `schema.graphql`:
 
 - **ClickHouse only** (`@storage(postgres: false, clickhouse: true)`): the `*Snapshot` entities and the Aero append-only event rows (`Aero*Event`, `SAeroPositionEvent`). Handlers only ever write them. They are not served over GraphQL.
 - **Postgres only, hidden from the API** (`@storage(postgres: true, clickhouse: false) @internal`): handler working state that has no analytical value, i.e. the mint/transfer correlation entities (including the Aero NFPM ones: `AeroNFPMMintPool`, `AeroNFPMPendingMint`, and the NFPM fee hand-over `NFPMCollectFeesInTx`), the V2 swap-fee hand-over `V2SwapFeesInTx`, the Hyperlane staging entities, `PoolTickMap`, `TokenPricingPools` and `AeroGaugePendingReferral`.
