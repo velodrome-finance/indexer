@@ -1,17 +1,27 @@
 # Velodrome V2, Aerodrome & Aero multi-chain indexer
 
-A multi-chain blockchain indexer for [Velodrome V2](https://velodrome.finance/)
-(Optimism) and [Aerodrome](https://aerodrome.finance/) (Base) and their
-superchain deployments, and for **Aero** (MetaDEX), the merged deployment
-launched on 2026-10-21. It ingests on-chain events for pools, gauges, voting,
-veNFTs, concentrated-liquidity positions, automated liquidity management, pool
-launchers, and cross-chain swaps, and serves the derived state from a Postgres
-database. Legacy and Aero pools share one data model: `Pool.deployment`
-(`VELODROME` / `AERODROME` / `AERO`) tells them apart
+One indexer and one database for three deployments on 16 chains:
+
+| Deployment | `Pool.deployment` | Chains |
+| --- | --- | --- |
+| [Velodrome](https://velodrome.finance/) V2 and Slipstream, with the superchain leaf deployments | `VELODROME` | Optimism, Celo, Soneium, Ink, Mode, Lisk, Unichain, Fraxtal, Metal, Superseed, Swell |
+| [Aerodrome](https://aerodrome.finance/) | `AERODROME` | Base |
+| **Aero** (MetaDEX), the merged deployment launched on 2026-10-21 | `AERO` | Base, Optimism, Ethereum, Arbitrum, Ink, Robinhood Chain, Arc |
+
+It ingests on-chain events for pools, gauges, voting, veNFTs,
+concentrated-liquidity positions, automated liquidity management, pool
+launchers, and cross-chain swaps. Legacy and Aero pools share one data model,
+so one query covers all three deployments
 ([ADR 0005](docs/adr/0005-one-data-model-for-legacy-and-aero-pools.md)). Aero
 gauges, staking, emissions, sAERO, allocations, allocator rewards, the Minter
 and the legacy-to-Aero migration are indexed into their own `Aero*` / `SAero*`
 entities ([ADR 0006](docs/adr/0006-aero-gauges-and-governance.md)).
+
+Current state is served over GraphQL from Postgres. The full history (entity
+versions, hourly snapshots and event rows) is in ClickHouse
+([`docs/clickhouse.md`](docs/clickhouse.md)). Token prices are derived from
+indexed pool state, not read from an oracle
+([ADR 0003](docs/adr/0003-pool-derived-token-prices.md)).
 
 Built in TypeScript on the [Envio HyperIndex](https://docs.envio.dev/) platform
 (v3.18).
@@ -52,6 +62,8 @@ Networks are defined in `config.yaml`:
 | Arbitrum | 42161    | Aero               | Arc             | 5042     | Aero (incl. the lite launch) |
 
 The Aero-only chains start at their first Aero contract's deploy block.
+Lisk, Swell and Superseed are no longer advancing and stop at a fixed
+`end_block` (39,746,606, 27,851,500 and 32,854,188).
 
 ## Getting started
 
@@ -372,6 +384,9 @@ the GraphQL API, the value-scaling rules, and example queries.
 - [`docs/querying.md`](docs/querying.md) — consumer's guide: querying the
   GraphQL API, value scaling, and example queries
 - [`docs/schema.md`](docs/schema.md) — complete entity & field reference
+- [`docs/clickhouse.md`](docs/clickhouse.md) — ClickHouse storage: table
+  layout, history rows, and the optional analytics layer
+- [`docs/adr/`](docs/adr/) — design decisions (pricing, per-chain mode, Aero)
 - [`CLAUDE.md`](CLAUDE.md) — in-repo architecture and contributor guide
 - [`docs/agents/`](docs/agents/) — issue-tracker, triage-label, and domain
   workflow docs
