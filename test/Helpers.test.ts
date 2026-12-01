@@ -9,12 +9,14 @@ import { TEN_TO_THE_18_BI, TokenId, toChecksumAddress } from "../src/Constants";
 import type { handlerContext } from "../src/EntityTypes";
 import type { Pool } from "../src/EntityTypes";
 import {
+  boundV2LegsUSD,
   calculateLiquidityUSD,
   calculatePositionAmountsFromLiquidity,
   calculateTotalUSD,
   computeLiquidityDeltaFromAmounts,
   computeNonCLStakedUSD,
   concentratedLiquidityToUSD,
+  normalizeTokenAmountTo1e18,
   pickTrustedSwapVolumeUSD,
   runAsyncWithErrorLog,
   sortByBlockThenLogIndex,
@@ -127,6 +129,7 @@ describe("Helpers", () => {
         amount1,
         mockToken0Data,
         mockToken1Data,
+        mockToken0Data.chainId,
       );
       // 1 token0 * $1 + 2 token1 * $1 = $3, in 1e18-base
       expect(total).toBe(3n * 1000000000000000000n);
@@ -144,6 +147,7 @@ describe("Helpers", () => {
         amount1,
         token0NonWL,
         mockToken1Data,
+        mockToken0Data.chainId,
       );
       // Only token1 contributes: 2 * $1 = $2
       expect(total).toBe(2n * 1000000000000000000n);
@@ -161,6 +165,7 @@ describe("Helpers", () => {
         amount1,
         mockToken0Data,
         token1NonWL,
+        mockToken0Data.chainId,
       );
       // Only token0 contributes: 1 * $1 = $1
       expect(total).toBe(1n * 1000000000000000000n);
@@ -180,6 +185,7 @@ describe("Helpers", () => {
         2000000n,
         token0NonWL,
         token1NonWL,
+        mockToken0Data.chainId,
       );
       expect(total).toBe(0n);
     });
@@ -192,14 +198,15 @@ describe("Helpers", () => {
         ...mockToken0Data,
         id: TokenId(1135, ION_LISK),
         address: ION_LISK as `0x${string}`,
-        chainId: 1135,
         isWhitelisted: true,
       };
+      // The blacklist is keyed by the event's chain (Lisk), passed explicitly.
       const total = calculateTotalUSD(
         amount0,
         amount1,
         blacklistedToken0,
         mockToken1Data,
+        1135,
       );
       // token0 gated to 0 by BLACKLIST; only token1 contributes
       expect(total).toBe(2n * 1000000000000000000n);
@@ -211,6 +218,7 @@ describe("Helpers", () => {
         2000000n,
         undefined,
         mockToken1Data,
+        mockToken1Data.chainId,
       );
       // token0 undefined -> 0; only token1 contributes
       expect(total).toBe(2n * 1000000000000000000n);
@@ -222,6 +230,7 @@ describe("Helpers", () => {
         2000000n,
         undefined,
         undefined,
+        mockToken0Data.chainId,
       );
       expect(total).toBe(0n);
     });
@@ -279,7 +288,13 @@ describe("Helpers", () => {
       // LFI leg re-valued at implied $0.00006 → $60,000; USDC leg $4,000.
       expect(capped).toBe(64_000n * TEN_TO_THE_18_BI);
       // Sanity: the un-capped oracle path would have produced > $24B.
-      const uncapped = calculateTotalUSD(lfiReserve, usdcReserve, lfi, usdc);
+      const uncapped = calculateTotalUSD(
+        lfiReserve,
+        usdcReserve,
+        lfi,
+        usdc,
+        BASE,
+      );
       expect(uncapped > 24_000_000_000n * TEN_TO_THE_18_BI).toBe(true);
     });
 
@@ -305,7 +320,7 @@ describe("Helpers", () => {
       // USDe leg stays $1; total = $1 + $300,000 — identical to the un-capped sum.
       expect(capped).toBe(300_001n * TEN_TO_THE_18_BI);
       expect(capped).toBe(
-        calculateTotalUSD(usdeReserve, usdcReserve, usde, usdc),
+        calculateTotalUSD(usdeReserve, usdcReserve, usde, usdc, BASE),
       );
     });
 
@@ -346,7 +361,7 @@ describe("Helpers", () => {
       );
       // Floor blocks the cap; identical to the un-capped (poisoned) sum.
       expect(result).toBe(
-        calculateTotalUSD(lfiReserve, usdcReserve, lfi, usdc),
+        calculateTotalUSD(lfiReserve, usdcReserve, lfi, usdc, BASE),
       );
     });
 
@@ -369,7 +384,7 @@ describe("Helpers", () => {
       // 10× is not > 10×, so no cap: token leg = 1,000 × $10 = $10,000; USDC $4,000.
       expect(result).toBe(14_000n * TEN_TO_THE_18_BI);
       expect(result).toBe(
-        calculateTotalUSD(tokReserve, usdcReserve, tok, usdc),
+        calculateTotalUSD(tokReserve, usdcReserve, tok, usdc, BASE),
       );
     });
 
@@ -390,8 +405,139 @@ describe("Helpers", () => {
       );
       // No hard anchor → no cap; identical to the un-capped sum.
       expect(result).toBe(
-        calculateTotalUSD(lfiReserve, otherReserve, lfi, other),
+        calculateTotalUSD(lfiReserve, otherReserve, lfi, other, BASE),
       );
+    });
+  });
+
+  describe("V2 leg bound (ADR 0011)", () => {
+    const { createMockToken } = setupCommon();
+    const BASE = 8453;
+    const FLOCK = toChecksumAddress(
+      "0x5aB3D4c385B400F3aBB49e80DE2fAF6a88A7B691",
+    );
+    const DGLD = toChecksumAddress(
+      "0xd02f50E1017F493ffFFa70c8fCf09e349e11d6c9",
+    );
+    const E18 = TEN_TO_THE_18_BI;
+    const usd = (n: bigint) => n * E18;
+    const mk = (address: string, pricePerUSDNew: bigint): Token =>
+      createMockToken({
+        id: TokenId(BASE, address),
+        address: address as `0x${string}`,
+        chainId: BASE,
+        decimals: 18n,
+        pricePerUSDNew,
+        isWhitelisted: true,
+      });
+
+    describe("boundV2LegsUSD", () => {
+      it("leaves legs within the bound alone", () => {
+        expect(boundV2LegsUSD(usd(100n), usd(100n), false)).toBe(usd(200n));
+        expect(boundV2LegsUSD(usd(1_000n), usd(100n), false)).toBe(usd(1_100n));
+      });
+
+      it("counts the larger leg of a volatile pool at 10x the smaller", () => {
+        expect(boundV2LegsUSD(usd(1_001n), usd(100n), false)).toBe(usd(1_100n));
+        expect(boundV2LegsUSD(usd(3n), usd(28_000_000n), false)).toBe(usd(33n));
+      });
+
+      it("gives a stable pool 100x before it bounds", () => {
+        // A stable pool sits legitimately at 11:1 (jEUR/EURA on Optimism).
+        expect(boundV2LegsUSD(usd(544n), usd(49n), true)).toBe(usd(593n));
+        // A depeg at 29,574:1 (USDC/sUSD on Optimism, 2026-06).
+        expect(boundV2LegsUSD(usd(25n), usd(739_350n), true)).toBe(
+          usd(25n + 2_500n),
+        );
+      });
+
+      it("returns the other leg unchanged when one leg is worth 0", () => {
+        expect(boundV2LegsUSD(0n, usd(28_000_000n), false)).toBe(
+          usd(28_000_000n),
+        );
+        expect(boundV2LegsUSD(usd(5n), 0n, true)).toBe(usd(5n));
+        expect(boundV2LegsUSD(0n, 0n, false)).toBe(0n);
+      });
+    });
+
+    describe("calculateLiquidityUSD with the V2 option", () => {
+      // FLOCK/DGLD on Base, 0x2b1CEd170A3cB7CFB1e21657B4BCc3Dd0594639a, as
+      // synced in 2026-11: 16.67 FLOCK at $0.0356 and 17,933.25 DGLD at
+      // $1,591.61, both whitelisted when the TVL was written.
+      const flock = mk(FLOCK, 35_600_000_000_000_000n);
+      const dgld = mk(DGLD, 1_591_609_835_000_000_000_000n);
+      const flockReserve = 16_670_468_474_126_096_502n;
+      const dgldReserve = 17_933_250_047_493_057_522_268n;
+      const token0Price = 1_075_749_615_274_873_603_936n;
+      const token1Price = 929_584_343_606_278n;
+      const flockLeg = (flockReserve * 35_600_000_000_000_000n) / E18;
+
+      it("values the drained FLOCK/DGLD pool at 11x its FLOCK, not at $28.5M", () => {
+        const unbounded = calculateLiquidityUSD(
+          flockReserve,
+          dgldReserve,
+          flock,
+          dgld,
+          token0Price,
+          token1Price,
+          BASE,
+        );
+        expect(unbounded > usd(28_500_000n)).toBe(true);
+
+        const bounded = calculateLiquidityUSD(
+          flockReserve,
+          dgldReserve,
+          flock,
+          dgld,
+          token0Price,
+          token1Price,
+          BASE,
+          { isStable: false },
+        );
+        expect(bounded).toBe(flockLeg * 11n);
+        expect(bounded < usd(7n)).toBe(true);
+      });
+
+      it("does not change a balanced V2 pool", () => {
+        const a = mk(FLOCK, usd(2n));
+        const b = mk(DGLD, usd(4n));
+        const args = [
+          1_000n * E18,
+          500n * E18,
+          a,
+          b,
+          E18 / 2n,
+          2n * E18,
+          BASE,
+        ] as const;
+        expect(calculateLiquidityUSD(...args, { isStable: false })).toBe(
+          calculateLiquidityUSD(...args),
+        );
+        expect(calculateLiquidityUSD(...args)).toBe(usd(4_000n));
+      });
+
+      it("keeps the single trusted leg when the other token is untrusted", () => {
+        const untrusted = createMockToken({
+          id: TokenId(BASE, DGLD),
+          address: DGLD as `0x${string}`,
+          chainId: BASE,
+          decimals: 18n,
+          pricePerUSDNew: usd(1_000n),
+          isWhitelisted: false,
+        });
+        expect(
+          calculateLiquidityUSD(
+            flockReserve,
+            dgldReserve,
+            flock,
+            untrusted,
+            token0Price,
+            token1Price,
+            BASE,
+            { isStable: false },
+          ),
+        ).toBe(flockLeg);
+      });
     });
   });
 
@@ -1063,6 +1209,7 @@ describe("Helpers", () => {
         amount1,
         mockToken0,
         mockToken1,
+        mockToken0.chainId,
       );
 
       const result = concentratedLiquidityToUSD(
@@ -1070,6 +1217,7 @@ describe("Helpers", () => {
         sqrtPriceX96,
         tickLower,
         tickUpper,
+        mockToken0.chainId,
         mockToken0,
         mockToken1,
       );
@@ -1087,6 +1235,7 @@ describe("Helpers", () => {
         sqrtPriceX96,
         -100n,
         100n,
+        mockToken0.chainId,
         undefined,
         undefined,
       );
@@ -1102,6 +1251,7 @@ describe("Helpers", () => {
         sqrtPriceX96,
         -100n,
         100n,
+        mockToken0.chainId,
         mockToken0,
         mockToken1,
       );
@@ -1141,6 +1291,7 @@ describe("Helpers", () => {
         amount1,
         mockToken0,
         mockToken1,
+        mockPool.chainId,
       );
 
       const result = computeNonCLStakedUSD(
@@ -1152,6 +1303,7 @@ describe("Helpers", () => {
           token1Instance: mockToken1,
         },
         mockContext,
+        mockPool.chainId,
       );
 
       expect(result).toBe(expectedUSD);
@@ -1176,6 +1328,7 @@ describe("Helpers", () => {
           token1Instance: mockToken1,
         },
         mockContext,
+        mockPool.chainId,
       );
 
       expect(result).toBe(0n);
@@ -1199,6 +1352,7 @@ describe("Helpers", () => {
           token1Instance: mockToken1,
         },
         mockContext,
+        mockPool.chainId,
       );
 
       expect(result).toBe(0n);
@@ -1222,6 +1376,7 @@ describe("Helpers", () => {
           token1Instance: mockToken1,
         },
         mockContext,
+        mockPool.chainId,
       );
 
       expect(result).toBe(0n);
@@ -1254,6 +1409,31 @@ describe("Helpers", () => {
       expect(pickTrustedSwapVolumeUSD(0n, 0n)).toBe(0n);
       expect(pickTrustedSwapVolumeUSD(undefined, undefined)).toBe(0n);
       expect(pickTrustedSwapVolumeUSD(undefined, 0n)).toBe(0n);
+    });
+  });
+
+  describe("normalizeTokenAmountTo1e18", () => {
+    it("scales 6-, 8- and 18-decimal amounts to 1e18", () => {
+      expect(normalizeTokenAmountTo1e18(5n * 10n ** 6n, 6)).toBe(
+        5n * TEN_TO_THE_18_BI,
+      );
+      expect(normalizeTokenAmountTo1e18(5n * 10n ** 8n, 8)).toBe(
+        5n * TEN_TO_THE_18_BI,
+      );
+      expect(normalizeTokenAmountTo1e18(5n * TEN_TO_THE_18_BI, 18)).toBe(
+        5n * TEN_TO_THE_18_BI,
+      );
+    });
+
+    it("treats a 0-decimal amount as whole units (previously left unscaled, i.e. read as 18 decimals)", () => {
+      expect(normalizeTokenAmountTo1e18(5n, 0)).toBe(5n * TEN_TO_THE_18_BI);
+    });
+
+    it("stays exact above 22 decimals", () => {
+      // 10 ** 24 as a JS number is not exactly 1e24.
+      expect(normalizeTokenAmountTo1e18(7n * 10n ** 24n, 24)).toBe(
+        7n * TEN_TO_THE_18_BI,
+      );
     });
   });
 });
