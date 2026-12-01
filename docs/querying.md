@@ -51,7 +51,7 @@ entity prevents querying the wrong one.
 | Kind | What it is | Examples | Use it for |
 | ---- | ---------- | -------- | ---------- |
 | **Latest-state aggregates** | One row per thing, always holding the current value | `Pool`, `Token`, `UserStatsPerPool`, `NonFungiblePosition`, `VeNFTState`, `ALM_LP_Wrapper` | The current value of an entity |
-| **Snapshots** | Hourly, epoch-aligned copies of an aggregate | `PoolSnapshot`, `TokenPriceSnapshot`, `UserStatsPerPoolSnapshot`, … | Historical and time-series queries (charts, TVL over time) |
+| **Snapshots** | Hourly, epoch-aligned copies of an aggregate, in ClickHouse only | `PoolSnapshot`, `TokenPriceSnapshot`, `UserStatsPerPoolSnapshot`, … | Historical and time-series queries (charts, TVL over time) |
 | **Internal buffers** | Short-lived bookkeeping rows used to correlate events, mostly deleted once consumed | `PoolTransferInTx`, `CLPoolMintEvent`, `Pending*`, `Tx*Registry` | Not intended for consumers |
 
 The buffers are listed under
@@ -82,6 +82,28 @@ curl -s https://<your-endpoint>/v1/graphql \
   -H 'content-type: application/json' \
   -d '{"query":"{ Pool(limit: 1) { id name totalLiquidityUSD } }"}'
 ```
+
+### History, snapshots and event rows: ClickHouse
+
+Snapshot entities (`PoolSnapshot`, `TokenPriceSnapshot`,
+`UserStatsPerPoolSnapshot`, …) and append-only event rows are stored in
+ClickHouse only; they have no GraphQL field. ClickHouse also holds every
+version of the latest-state entities. Each entity is a table named
+`envio_history_<Entity>` with the same field names as in GraphQL, plus
+`chainId`, `envio_checkpoint_id` (increasing with every change on that chain)
+and `envio_change` (`SET` or `DELETE`). Big integers are stored as strings:
+convert with `toUInt256OrZero(...)` (`toInt256OrZero` for signed fields).
+[`clickhouse.md`](clickhouse.md) describes the layout.
+
+Two rules keep ClickHouse queries fast:
+
+- Read the latest version of a row with
+  `argMax(field, envio_checkpoint_id) … GROUP BY id` on the history table, and
+  filter on `chainId` (and `id` or the address) in the `WHERE`. The views named
+  after the entity (`Pool`, `Token`, …) return the same thing but scan the
+  whole table on every query, which takes minutes on a full database.
+- `argMax` skips `NULL`s, so for nullable fields use
+  `argMax(tuple(field), envio_checkpoint_id).1`.
 
 ## Query basics
 
@@ -178,49 +200,61 @@ query OnePool {
 
 ### A pool's TVL and volume history (for a chart)
 
-Snapshots are hourly. Filter a pool's snapshots by time and read them in order.
+Snapshots are hourly and live in ClickHouse. Filter a pool's snapshots by time
+and read them in order.
 
-```graphql
-query PoolHistory {
-  PoolSnapshot(
-    where: {
-      poolAddress: { _eq: "0x..." }
-      chainId: { _eq: 8453 }
-      timestamp: { _gte: "2026-05-01T00:00:00Z" }
-    }
-    order_by: { timestamp: asc }
-  ) {
-    timestamp
-    totalLiquidityUSD
-    totalVolumeUSD
-    totalFeesGeneratedUSD
-  }
-}
+```sql
+SELECT
+  timestamp,
+  argMax(toFloat64(toUInt256OrZero(totalLiquidityUSD)) / 1e18, envio_checkpoint_id)     AS tvl_usd,
+  argMax(toFloat64(toUInt256OrZero(totalVolumeUSD)) / 1e18, envio_checkpoint_id)        AS volume_usd,     -- cumulative
+  argMax(toFloat64(toUInt256OrZero(totalFeesGeneratedUSD)) / 1e18, envio_checkpoint_id) AS fees_usd        -- cumulative
+FROM envio_history_PoolSnapshot
+WHERE chainId = 8453
+  AND poolAddress = '0x...'            -- checksummed
+  AND timestamp >= '2026-05-01 00:00:00'
+GROUP BY timestamp
+ORDER BY timestamp
 ```
+
+A snapshot row is written by the first event of its hour and holds the pool's
+state after that event. An hour with no event has no row, so carry the previous
+row forward for a continuous series. Volume and fees are cumulative: the amount
+for an hour is the difference between consecutive rows.
 
 ### A token's current price and price history
 
+Look a token up by address. Symbols are not unique: `symbol: "AERO"` on Base
+matches 21 tokens, most of them look-alikes.
+
 ```graphql
 query TokenPrice {
-  Token(where: { chainId: { _eq: 8453 }, symbol: { _eq: "AERO" } }) {
-    address
+  Token(where: { chainId: { _eq: 8453 }, address: { _eq: "0x940181a94A35A4569E4529A3CDfB74e38FD98631" } }) {
+    symbol
     decimals
     pricePerUSDNew         # ÷ 1e18 → USD per token
     isWhitelisted
     priceTrustOutcome      # see the caveats below
   }
-  TokenPriceSnapshot(
-    where: { chainId: { _eq: 8453 }, address: { _eq: "0x..." } }
-    order_by: { lastUpdatedTimestamp: asc }
-  ) {
-    lastUpdatedTimestamp
-    pricePerUSDNew
-    priceSource            # pinned / pool / canonical-seed / canonical-snapshot / canonical-rpc = priced this hour
-    pricingPoolId          # pool the price came through (priceSource = pool)
-    pricingSourceTokenId   # cross-chain source token (priceSource = canonical-*)
-    pricingDepthUSD        # depth of the winning candidate, ÷ 1e18 → USD
-  }
 }
+```
+
+The hourly price history is in ClickHouse:
+
+```sql
+SELECT
+  lastUpdatedTimestamp,
+  argMax(toFloat64(toUInt256OrZero(pricePerUSDNew)) / 1e18, envio_checkpoint_id)  AS price_usd,
+  argMax(priceSource, envio_checkpoint_id)          AS price_source,   -- pinned / pool / canonical-seed / canonical-snapshot / canonical-rpc = priced this hour
+  argMax(pricingPoolId, envio_checkpoint_id)        AS pricing_pool,   -- pool the price came through (price_source = pool)
+  argMax(pricingSourceTokenId, envio_checkpoint_id) AS source_token,   -- cross-chain source token (price_source = canonical-*)
+  argMax(toFloat64(toUInt256OrZero(pricingDepthUSD)) / 1e18, envio_checkpoint_id) AS depth_usd
+FROM envio_history_TokenPriceSnapshot
+WHERE chainId = 8453
+  AND address = '0x940181a94A35A4569E4529A3CDfB74e38FD98631'
+  AND lastUpdatedTimestamp >= '2026-05-01 00:00:00'
+GROUP BY lastUpdatedTimestamp
+ORDER BY lastUpdatedTimestamp
 ```
 
 ### A wallet's full activity in a pool
@@ -299,9 +333,10 @@ query PoolIncentives {
 
 ### Total TVL across a chain
 
-This query requires a deployment that exposes Hasura aggregations. If
-`Pool_aggregate` is absent from the schema, retrieve every pool on the chain
-(paginating with `limit` and `offset`) and sum `totalLiquidityUSD` client-side.
+This query requires a deployment that exposes Hasura aggregations (Envio's
+hosted service does not). If `Pool_aggregate` is absent from the schema,
+retrieve every pool on the chain (paginating with `limit` and `offset`) and sum
+`totalLiquidityUSD` client-side, or use the ClickHouse query below.
 
 ```graphql
 query ChainTVL {
@@ -313,6 +348,24 @@ query ChainTVL {
   }
 }
 ```
+
+```sql
+SELECT count() AS pools, sum(tvl_usd) AS tvl_usd
+FROM (
+  SELECT
+    id,
+    argMax(toFloat64(toUInt256OrZero(totalLiquidityUSD)) / 1e18, envio_checkpoint_id) AS tvl_usd,
+    argMax(envio_change, envio_checkpoint_id) AS last_change
+  FROM envio_history_Pool
+  WHERE chainId = 8453
+  GROUP BY id
+)
+WHERE last_change = 'SET'
+```
+
+Use the `Pool` rows for current TVL, not the latest snapshot of each pool: a
+pool emptied later in the hour of its last snapshot keeps that snapshot's
+value.
 
 ### Votes and emissions of a superchain leaf pool (Mode, Lisk, Metal, …)
 
@@ -540,7 +593,8 @@ The following are non-obvious properties of the data rather than defects.
   raw token-amount counterpart (issue #813).
 - **Snapshots are hourly and epoch-aligned**, not per-event. For a value at an
   exact block, read the latest-state aggregate. For trends, read the snapshot
-  series. A snapshot's `timestamp` is the epoch it represents.
+  series. A snapshot's `timestamp` is the epoch it represents, and the row
+  holds the state after the first event of that hour, not the hour's close.
 - **Addresses are stored checksummed.** Match them exactly, or use `_ilike` for
   case-insensitive matching. Entity `id`s are deterministic strings:
   `{chainId}-{address}` for pools and tokens,
